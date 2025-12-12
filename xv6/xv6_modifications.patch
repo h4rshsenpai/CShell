@@ -1,0 +1,460 @@
+diff --git a/Makefile b/Makefile
+index ee67e06..fb58845 100644
+--- a/Makefile
++++ b/Makefile
+@@ -72,6 +72,7 @@ CFLAGS += -fno-builtin-memcpy -Wno-main
+ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
+ CFLAGS += -I.
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
++CFLAGS += $(EXTRA_FLAGS)
+ 
+ # Disable PIE when possible (for Ubuntu 16.10 toolchain)
+ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
+@@ -83,6 +84,17 @@ endif
+ 
+ LDFLAGS = -z max-page-size=4096
+ 
++# Scheduler selection via make qemu SCHEDULER=FCFS or SCHEDULER=CFS
++ifeq ($(SCHEDULER),FCFS)
++CFLAGS += -DSCHEDULER_FCFS
++$(info Building with FCFS scheduler)
++else ifeq ($(SCHEDULER),CFS)
++CFLAGS += -DSCHEDULER_CFS
++$(info Building with CFS scheduler)
++else
++$(info Building with default Round Robin scheduler)
++endif
++
+ $K/kernel: $(OBJS) $K/kernel.ld
+ 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
+ 	$(OBJDUMP) -S $K/kernel > $K/kernel.asm
+@@ -142,6 +154,10 @@ UPROGS=\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
++	$U/_readcount\
++	$U/_spin\
++	$U/_schedset\
++	$U/_schedulertest\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 122d9ca..b0ba3ac 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -33,6 +33,9 @@ void            fileinit(void);
+ int             fileread(struct file*, uint64, int n);
+ int             filestat(struct file*, uint64 addr);
+ int             filewrite(struct file*, uint64, int n);
++// readcount globals
++extern struct spinlock readcount_lock;
++extern uint64       readcount;
+ 
+ // fs.c
+ void            fsinit(int);
+@@ -101,6 +104,7 @@ void            yield(void);
+ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
+ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
+ void            procdump(void);
++uint32          cfs_weight_from_nice(int nice);
+ 
+ // swtch.S
+ void            swtch(struct context*, struct context*);
+diff --git a/kernel/file.c b/kernel/file.c
+index 8912b7e..3bee52e 100644
+--- a/kernel/file.c
++++ b/kernel/file.c
+@@ -19,10 +19,17 @@ struct {
+   struct file file[NFILE];
+ } ftable;
+ 
++// Global counter for total bytes read via read() since boot.
++// Protected by readcount_lock.
++struct spinlock readcount_lock;
++uint64 readcount; // wraps naturally on overflow
++
+ void
+ fileinit(void)
+ {
+   initlock(&ftable.lock, "ftable");
++  initlock(&readcount_lock, "readcount");
++  readcount = 0;
+ }
+ 
+ // Allocate a file structure.
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 9d6cf3f..5634185 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -6,6 +6,29 @@
+ #include "proc.h"
+ #include "defs.h"
+ 
++#define NICE0_WEIGHT 1024
++
++uint32
++cfs_weight_from_nice(int nice)
++{
++  if(nice < -20) nice = -20;
++  if(nice > 19) nice = 19;
++  uint64 w = NICE0_WEIGHT;
++  if(nice > 0){
++    for(int i=0;i<nice;i++){
++      w = (w * 4 + 2) / 5; // round
++      if(w < 1) w = 1;
++    }
++  } else if(nice < 0){
++    for(int i=0;i< -nice;i++){
++      w = (w * 5 + 2) / 4; // round
++    }
++  }
++  if(w < 15) w = 15; // clamp to lowest specified
++  if(w > 88761) w = 88761; // clamp to highest specified
++  return (uint32)w;
++}
++
+ struct cpu cpus[NCPU];
+ 
+ struct proc proc[NPROC];
+@@ -124,6 +147,11 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  // init scheduling fields
++  p->nice = 0;
++  p->weight = cfs_weight_from_nice(p->nice);
++  p->vruntime = 0;
++  p->in_slice_ticks = 0;
+ 
+   // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+@@ -227,6 +255,7 @@ userinit(void)
+   p->cwd = namei("/");
+ 
+   p->state = RUNNABLE;
++  p->ctime = ticks;
+ 
+   release(&p->lock);
+ }
+@@ -297,6 +326,7 @@ kfork(void)
+ 
+   acquire(&np->lock);
+   np->state = RUNNABLE;
++  np->ctime = ticks;
+   release(&np->lock);
+ 
+   return pid;
+@@ -435,23 +465,95 @@ scheduler(void)
+     intr_off();
+ 
+     int found = 0;
++
++#ifdef SCHEDULER_FCFS
++    // First-Come-First-Serve: pick RUNNABLE with earliest creation time.
++    struct proc *best = 0;
++    uint best_ctime = (uint)-1;
++    for(p = proc; p < &proc[NPROC]; p++){
++      acquire(&p->lock);
++      if(p->state == RUNNABLE){
++        if(p->ctime < best_ctime){
++          if(best) release(&best->lock);
++          best = p;
++          best_ctime = p->ctime;
++          continue; // keep best locked
++        }
++      }
++      release(&p->lock);
++    }
++    if(best){
++      // run to completion (until exit or sleep), no time slicing
++      best->state = RUNNING;
++      c->proc = best;
++      swtch(&c->context, &best->context);
++      c->proc = 0;
++      release(&best->lock);
++      found = 1;
++    }
++#elif defined(SCHEDULER_CFS)
++    // Completely Fair Scheduler (simplified)
++    // Compute runnable count and find proc with smallest vruntime
++    int runnable = 0;
++    struct proc *best = 0;
++    uint64 best_vr = (uint64)-1;
++    for(p = proc; p < &proc[NPROC]; p++){
++      acquire(&p->lock);
++      if(p->state == RUNNABLE){
++        runnable++;
++        if(p->vruntime < best_vr){
++          if(best) release(&best->lock);
++          best = p;
++          best_vr = p->vruntime;
++          continue; // keep best locked
++        }
++      }
++      release(&p->lock);
++    }
++    if(best){
++      // time slice: target_latency / runnable, min 3 ticks
++      int target_latency = 48;
++      int slice = target_latency / (runnable > 0 ? runnable : 1);
++      if(slice < 3) slice = 3;
++
++      // Log runnable vruntimes and choice (optional)
++#ifdef CFS_DEBUG_LOGS
++      printf("[Scheduler Tick]\n");
++      for(p = proc; p < &proc[NPROC]; p++){
++        if(p == best) continue; // best already locked
++        acquire(&p->lock);
++        if(p->state == RUNNABLE)
++          printf("PID: %d | vRuntime: %lu\n", p->pid, p->vruntime);
++        release(&p->lock);
++      }
++      printf("PID: %d | vRuntime: %lu\n", best->pid, best->vruntime);
++      printf("--> Scheduling PID %d (lowest vRuntime) for %d ticks\n", best->pid, slice);
++#endif
++
++      best->state = RUNNING;
++      best->in_slice_ticks = slice;
++      c->proc = best;
++      swtch(&c->context, &best->context);
++      // when we return, best may have changed state
++      c->proc = 0;
++      // vruntime update handled in tick path via yield/preemption; nothing else here
++      release(&best->lock);
++      found = 1;
++    }
++#else
++    // Default Round-Robin
+     for(p = proc; p < &proc[NPROC]; p++) {
+       acquire(&p->lock);
+       if(p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+         p->state = RUNNING;
+         c->proc = p;
+         swtch(&c->context, &p->context);
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+         c->proc = 0;
+         found = 1;
+       }
+       release(&p->lock);
+     }
++#endif
+     if(found == 0) {
+       // nothing to run; stop running on this core until an interrupt.
+       asm volatile("wfi");
+@@ -681,7 +783,12 @@ procdump(void)
+       state = states[p->state];
+     else
+       state = "???";
+-    printf("%d %s %s", p->pid, state, p->name);
++  printf("%d %s %s", p->pid, state, p->name);
++#ifdef SCHEDULER_FCFS
++  printf(" ctime=%u", p->ctime);
++#elif defined(SCHEDULER_CFS)
++  printf(" nice=%d weight=%u vruntime=%lu", p->nice, p->weight, p->vruntime);
++#endif
+     printf("\n");
+   }
+ }
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..f4a6e50 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -104,4 +104,12 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++  // Scheduling fields
++  uint ctime;                  // creation time (ticks)
++  // CFS fields
++  int nice;                    // nice value [-20,19], default 0
++  uint32 weight;               // scheduling weight derived from nice
++  uint64 vruntime;             // virtual runtime in ticks*scale
++  int in_slice_ticks;          // number of ticks consumed in current slice
+ };
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 076d965..abc7855 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,8 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_getreadcount(void);
++extern uint64 sys_setnice(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +128,8 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_getreadcount] sys_getreadcount,
++[SYS_setnice] sys_setnice,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 3dd926d..6e2a203 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,5 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_getreadcount 22
++#define SYS_setnice 23
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index d8234ce..1035037 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -71,12 +71,19 @@ sys_read(void)
+   struct file *f;
+   int n;
+   uint64 p;
++  int r;
+ 
+   argaddr(1, &p);
+   argint(2, &n);
+   if(argfd(0, 0, &f) < 0)
+     return -1;
+-  return fileread(f, p, n);
++  r = fileread(f, p, n);
++  if(r > 0){
++    acquire(&readcount_lock);
++    readcount += (uint64)r; // wraps on overflow naturally
++    release(&readcount_lock);
++  }
++  return r;
+ }
+ 
+ uint64
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3044d00..a4fe61f 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -105,3 +105,31 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++// Return total number of bytes read via read() since boot.
++uint64
++sys_getreadcount(void)
++{
++  uint64 v;
++  acquire(&readcount_lock);
++  v = readcount;
++  release(&readcount_lock);
++  return v;
++}
++
++extern uint32 cfs_weight_from_nice(int nice); // from proc.c
++
++uint64
++sys_setnice(void)
++{
++  int n;
++  argint(0, &n);
++  if(n < -20) n = -20;
++  if(n > 19) n = 19;
++  struct proc *p = myproc();
++  acquire(&p->lock);
++  p->nice = n;
++  p->weight = cfs_weight_from_nice(p->nice);
++  release(&p->lock);
++  return 0;
++}
+diff --git a/kernel/trap.c b/kernel/trap.c
+index a41cd69..eded95f 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -80,9 +80,30 @@ usertrap(void)
+   if(killed(p))
+     kexit(-1);
+ 
+-  // give up the CPU if this is a timer interrupt.
+-  if(which_dev == 2)
++  // On each timer tick, handle scheduler-specific accounting and preemption.
++  if(which_dev == 2){
++#ifdef SCHEDULER_FCFS
++    // FCFS: do not time-slice; only yield if process voluntarily sleeps or exits.
++    // no preemption here
++#elif defined(SCHEDULER_CFS)
++    // CFS: update vruntime and preempt when slice is consumed
++    if(p->state == RUNNING){
++      // scale: vruntime += 1024 * 1 / weight per tick
++      uint64 delta = (uint64)1024;
++      if(p->weight == 0) p->weight = 1;
++      p->vruntime += delta / p->weight + ((delta % p->weight) ? 1 : 0); // ceil div to avoid stagnation
++      if(p->in_slice_ticks > 0){
++        p->in_slice_ticks--;
++        if(p->in_slice_ticks == 0){
++          yield();
++        }
++      }
++    }
++#else
++    // default RR
+     yield();
++#endif
++  }
+ 
+   prepare_return();
+ 
+@@ -152,8 +173,25 @@ kerneltrap()
+   }
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if(which_dev == 2 && myproc() != 0)
++  if(which_dev == 2 && myproc() != 0){
++#ifdef SCHEDULER_FCFS
++    // No preemption
++#elif defined(SCHEDULER_CFS)
++    struct proc *rp = myproc();
++    if(rp->state == RUNNING){
++      uint64 delta = (uint64)1024;
++      if(rp->weight == 0) rp->weight = 1;
++      rp->vruntime += delta / rp->weight + ((delta % rp->weight) ? 1 : 0);
++      if(rp->in_slice_ticks > 0){
++        rp->in_slice_ticks--;
++        if(rp->in_slice_ticks == 0)
++          yield();
++      }
++    }
++#else
+     yield();
++#endif
++  }
+ 
+   // the yield() may have caused some traps to occur,
+   // so restore trap registers for use by kernelvec.S's sepc instruction.
+diff --git a/user/user.h b/user/user.h
+index ac84de9..108e661 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -24,6 +24,8 @@ int getpid(void);
+ char* sys_sbrk(int,int);
+ int pause(int);
+ int uptime(void);
++int getreadcount(void);
++int setnice(int);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index c5d4c3a..57c765e 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -42,3 +42,5 @@ entry("getpid");
+ entry("sbrk");
+ entry("pause");
+ entry("uptime");
++entry("getreadcount");
++entry("setnice");
